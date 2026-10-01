@@ -15,7 +15,9 @@ skills/
 agents/
 ccstatusline/"
 
-EXCLUDE_PATTERNS="skills/claude-sync/"
+# skills/synced/: Claude Code's per-machine cache of account-synced skills (manifest + round IDs differ per host)
+EXCLUDE_PATTERNS="skills/claude-sync/
+skills/synced/"
 
 DRY_RUN=false
 

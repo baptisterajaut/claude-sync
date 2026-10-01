@@ -70,3 +70,14 @@ skills/")
     [[ "$result" != *"skills/claude-sync/"* ]]
     [[ "$result" == *"skills/grimoire/SKILL.md"* ]]
 }
+
+@test "enumerate_files excludes Claude Code synced skills cache" {
+    export CLAUDE_SYNC_CONFIG_DIR="$CONFIG_DIR"
+    source ./claude-sync --source-only
+    mkdir -p "$LOCAL_DIR/skills/synced/abc" "$LOCAL_DIR/skills/grimoire"
+    echo "{}" > "$LOCAL_DIR/skills/synced/abc/manifest.json"
+    echo "test" > "$LOCAL_DIR/skills/grimoire/SKILL.md"
+    result=$(enumerate_files "$LOCAL_DIR" "skills/")
+    [[ "$result" != *"skills/synced/"* ]]
+    [[ "$result" == *"skills/grimoire/SKILL.md"* ]]
+}
