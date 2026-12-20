@@ -1,0 +1,1463 @@
+#!/usr/bin/env bash
+# memory-sync — isolated backup/sync of Claude memory, config and hooks.
+#
+# Two commands:
+#   memory-sync collect [--dry-run|--apply]  One-way, hash-approved backup of
+#                                             approved files into
+#                                             $MEMORY_REMOTE_PATH/incoming/$MEMORY_HOST_ID/
+#   memory-sync sync    [--dry-run|--apply]  SHA-256 three-way sync (local /
+#                                             last-sync base / remote current)
+#                                             of path-approved files.
+#
+# Default is --dry-run; --apply is required for any write. Hooks are copied
+# as data only — this script never executes anything from CLAUDE_DIR.
+#
+# Hardening design (v0.2):
+#   - Fail-closed I/O: every enumeration and hash failure is fatal to the
+#     parent shell before planning or writing (no process-substitution
+#     consumption of listings, no ignored hash errors).
+#   - Replan-under-lock: apply takes the flock BEFORE gathering state, so the
+#     plan is always computed under the lock. This coordinates memory-sync
+#     processes using the same config; it is not a lock on other editors.
+#   - Staged sources: every push/pull/snapshot source is copied to a private
+#     staging dir and re-hashed against the planned hash BEFORE any
+#     destination write; the installation temporary inode is re-hashed too.
+#   - Conflict-safe installs: every install declares expected source and
+#     destination hashes. New paths use atomic hard-link no-clobber creation;
+#     existing paths are moved into a private work dir, installed no-clobber,
+#     and old/new inodes are re-hashed. Conflicts are restored where possible
+#     or preserved for manual resolution. Replacement has a short path-absent
+#     window rather than risking silent loss of a concurrent writer's file.
+#   - Symlink-resistant writes: component-wise fail-closed directory creation
+#     (plain mkdir, never mkdir -p, -L checked before -e so dangling symlinks
+#     are caught), no-clobber installs, and realpath containment checks. These
+#     checks do not claim to stop every malicious namespace-renaming race.
+#     The ms_* helpers are shipped to the remote side via `declare -f`, so
+#     local and ssh modes share one implementation.
+#   - Snapshots: exclusively created (mkdir, collision-retried), built only
+#     from verified staged sources, and marked with a .complete file written
+#     last; a directory without .complete is an incomplete snapshot.
+#   - Base updates are a transaction: the complete new base is built and
+#     verified in a private staging dir, then swapped in with renames
+#     (with rollback on verification failure).
+#
+# Trust boundary: the configured roots (CLAUDE_DIR, CONFIG_DIR,
+# MEMORY_REMOTE_PATH) and their ancestors are trusted; nothing BELOW a root
+# may be a symlink, and every write below a root goes through the ms_*
+# primitives above.
+#
+# This script is deliberately self-contained: it does not share code or state
+# with ./claude-sync.
+set -euo pipefail
+umask 077
+
+VERSION="0.2.0"
+CONFIG_DIR="${CLAUDE_MEMORY_SYNC_CONFIG_DIR:-$HOME/.config/claude-memory-sync}"
+CONFIG_FILE="$CONFIG_DIR/config"
+COLLECT_ALLOW_FILE="$CONFIG_DIR/collect.allow"
+SYNC_ALLOW_FILE="$CONFIG_DIR/sync.allow"
+BASE_DIR="$CONFIG_DIR/last-sync"
+LOCK_FILE="$CONFIG_DIR/lock"
+
+MODE="dry" # "dry" or "apply"
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+die() {
+    echo "memory-sync: error: $*" >&2
+    exit 1
+}
+
+warn() {
+    echo "memory-sync: warning: $*" >&2
+}
+
+usage() {
+    cat <<EOF
+memory-sync $VERSION — backup/sync Claude memory, config and hooks
+
+Usage: memory-sync <command> [--dry-run|--apply]
+
+Commands:
+    collect   One-way backup of hash-approved files (collect.allow) to
+              \$MEMORY_REMOTE_PATH/incoming/\$MEMORY_HOST_ID/ (no overwrite)
+    sync      Three-way sync of path-approved files (sync.allow) between
+              CLAUDE_DIR, \$CONFIG_DIR/last-sync and \$MEMORY_REMOTE_PATH/current
+
+Options:
+    --dry-run     Preview only, no writes (default). collect: no network at all.
+                  sync: may read the remote, writes nothing.
+    --apply       Actually perform the operation (takes a persistent flock
+                  before gathering state).
+    -h, --help    Show this help
+    -v, --version Show version
+
+Config: \${CLAUDE_MEMORY_SYNC_CONFIG_DIR:-\$HOME/.config/claude-memory-sync}/config
+Keys:   CLAUDE_DIR, MEMORY_REMOTE_HOST, MEMORY_REMOTE_PATH, MEMORY_HOST_ID,
+        MEMORY_SSH_IDENTITY, SSH_PORT, SSH_CONNECT_TIMEOUT
+        MEMORY_REMOTE_HOST=local selects local/test mode (no ssh).
+
+Prereqs: bash >= 4, rsync, ssh, flock, sha256sum, realpath (GNU coreutils),
+standard Unix tools.
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Path / component validation
+# ---------------------------------------------------------------------------
+
+# A "safe component" is a single path segment: no slash, no leading dot, no
+# whitespace, no control characters, no backslashes, no shell metacharacters.
+# Used for strict identifiers (MEMORY_HOST_ID) and hook file names.
+SAFE_COMP_RE='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+
+is_safe_component() {
+    [[ "$1" =~ $SAFE_COMP_RE ]] || return 1
+    [[ "$1" != *. ]] || return 1 # no trailing dot
+    return 0
+}
+
+# A "project component" additionally allows ONE leading hyphen: real Claude
+# project directories are named like -home-poki or -mnt-world-projets-llms.
+# Leading dots, "." / "..", double hyphens, traversal and metacharacters
+# remain rejected.
+RELAXED_COMP_RE='^-?[A-Za-z0-9][A-Za-z0-9._-]*$'
+
+is_project_component() {
+    [[ "$1" =~ $RELAXED_COMP_RE ]] || return 1
+    [[ "$1" != *. ]] || return 1 # no trailing dot
+    return 0
+}
+
+# A component of an ABSOLUTE path (MEMORY_REMOTE_PATH, MEMORY_SSH_IDENTITY).
+# Dotfiles such as .ssh or .config are allowed, but exactly "." and "..",
+# empty components, whitespace/control characters, backslashes and shell
+# metacharacters are rejected (no traversal possible: no slash, no "..").
+ABS_COMP_RE='^[A-Za-z0-9._-]+$'
+
+is_abs_path_component() {
+    [[ -n "$1" ]] || return 1
+    [[ "$1" == "." || "$1" == ".." ]] && return 1
+    [[ "$1" =~ $ABS_COMP_RE ]] || return 1
+    return 0
+}
+
+# Basenames that are never synced, even inside an otherwise allowed shape.
+is_excluded_basename() {
+    case "$1" in
+        CLAUDE.local.md|settings*|credentials*|.[eE][nN][vV]*|*.pem|*.key|*.p12|*.pfx|*.kbx|id_*|*.env) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# validate_rel_path <relative-path>
+# Returns 0 only for the approved shapes:
+#   CLAUDE.md
+#   projects/<proj-comp>/memory/<name>.md
+#       <proj-comp> may start with one hyphen (real Claude dirs: -home-poki);
+#       <name> is any safe direct *.md basename (e.g. MEMORY.md,
+#       2-0-status-doc-audience.md) — it no longer has to match <proj-comp>.
+#   hooks/<safe-comp>            (direct regular files only)
+# Everything else (traversal, absolute paths, dot/empty components, nested
+# memory files, excluded basenames, whitespace/metacharacters) is rejected.
+validate_rel_path() {
+    local p="$1" base proj mem
+    [[ -n "$p" ]] || return 1
+    case "$p" in
+        /*|*/../*|*/..|../*|..|*/./*|*//*|./* ) return 1 ;;
+    esac
+    base="${p##*/}"
+    is_excluded_basename "$base" && return 1
+    if [[ "$p" == "CLAUDE.md" ]]; then
+        return 0
+    fi
+    if [[ "$p" =~ ^hooks/([^/]+)$ ]]; then
+        is_safe_component "${BASH_REMATCH[1]}"
+        return
+    fi
+    if [[ "$p" =~ ^projects/([^/]+)/memory/([^/]+)$ ]]; then
+        proj="${BASH_REMATCH[1]}"
+        mem="${BASH_REMATCH[2]}"
+        is_project_component "$proj" || return 1
+        [[ "$mem" == *.md ]] || return 1
+        is_safe_component "${mem%.md}" || return 1
+        return 0
+    fi
+    return 1
+}
+
+# check_no_symlinks <root> <rel> — reject if root or any component is a symlink.
+check_no_symlinks() {
+    local root="$1" rel="$2" cur comp
+    [[ -L "$root" ]] && return 1
+    cur="$root"
+    local -a comps
+    IFS='/' read -r -a comps <<< "$rel"
+    for comp in "${comps[@]}"; do
+        cur="$cur/$comp"
+        [[ -L "$cur" ]] && return 1
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Hashing and enumeration primitives — FAIL-CLOSED.
+# sha256_file returns nonzero on any failure; listings are captured into
+# LIST_OUT by functions that die on any error. Nothing is consumed through
+# process substitution, so a failure can never degrade into "empty state".
+# ---------------------------------------------------------------------------
+
+sha256_file() {
+    local out
+    if ! out="$(sha256sum -- "$1" 2>/dev/null)"; then return 1; fi
+    if [[ ! "$out" =~ ^([0-9a-f]{64})[[:space:]] ]]; then return 1; fi
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# parse_hash_lines: read `sha256sum` output on stdin, print "hash<TAB>relpath".
+# Lines that do not look like hash+path (sentinels, escaped names) are dropped.
+parse_hash_lines() {
+    local line h p
+    while IFS= read -r line; do
+        [[ ${#line} -ge 67 ]] || continue
+        h="${line:0:64}"
+        p="${line:66}"
+        [[ "$h" =~ ^[0-9a-f]{64}$ ]] || continue
+        p="${p#./}"
+        printf '%s\t%s\n' "$h" "$p"
+    done
+}
+
+LIST_OUT=""
+
+# local_list_hashes <dir> — set LIST_OUT to "hash<TAB>relpath" lines for
+# regular files under a LOCAL directory. Absent directory = empty tree
+# (legitimate on first run). Any other failure (symlink, not-a-dir, cd/find/
+# hash error) is fatal.
+local_list_hashes() {
+    local dir="$1" out
+    LIST_OUT=""
+    if [[ -L "$dir" ]]; then die "refusing to enumerate symlinked directory: $dir"; fi
+    if [[ ! -e "$dir" ]]; then return 0; fi
+    if [[ ! -d "$dir" ]]; then die "path exists but is not a directory: $dir"; fi
+    if ! out="$(cd "$dir" && find . -type f -exec sha256sum -- {} +)"; then
+        die "failed to enumerate directory (cd/find/hash error): $dir"
+    fi
+    LIST_OUT="$(printf '%s\n' "$out" | parse_hash_lines)"
+}
+
+# remote_list_hashes <dir> — same for the remote side (ssh mode ships the
+# POSIX ms_list_dir helper; local mode uses the local filesystem). Fatal on
+# transport error, symlinked dir, not-a-dir, or find/hash failure. A genuinely
+# absent directory yields an empty tree.
+remote_list_hashes() {
+    local dir="$1" out rc
+    LIST_OUT=""
+    if [[ "$MEMORY_REMOTE_HOST" == "local" ]]; then
+        local_list_hashes "$dir"
+        return 0
+    fi
+    if out="$(secure_remote "ms_list_dir '$dir'")"; then rc=0; else rc=$?; fi
+    case "$rc" in
+        0)
+            LIST_OUT="$(printf '%s\n' "$out" | parse_hash_lines)"
+            ;;
+        13) die "refusing to enumerate symlinked remote directory: $dir" ;;
+        14) die "remote path exists but is not a directory: $dir" ;;
+        *)  die "failed to enumerate remote directory (ssh/list error, rc=$rc): $dir" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Secure write primitives (shared with the remote side via declare -f).
+# Trust boundary: $root and its ancestors are trusted; nothing below $root
+# may be a symlink. All functions return nonzero codes instead of exiting so
+# they can run inside command substitution on the remote side.
+#   11 root is a symlink        12 root missing/not a dir
+#   13 symlink component       14 non-directory component / empty component
+#   15 mkdir/hash failure      16 mktemp failure
+#   17 cp failure              18 mv/ln failure
+#   19 destination is a dir    20 collision (noclobber)   21 staged hash mismatch
+#   22 containment check failed       23 concurrent modification/conflict
+# ---------------------------------------------------------------------------
+
+ms_root_ok() {
+    if [ -L "$1" ]; then return 11; fi
+    if [ ! -d "$1" ]; then return 12; fi
+    return 0
+}
+
+ms_ensure_root() {
+    # create root if absent (ancestors are trusted/config-defined), then verify
+    if [ -L "$1" ]; then return 11; fi
+    if [ ! -d "$1" ]; then
+        mkdir -p -- "$1" 2>/dev/null || return 12
+    fi
+    if [ -L "$1" ]; then return 11; fi
+    if [ ! -d "$1" ]; then return 12; fi
+    return 0
+}
+
+ms_secure_mkdir_p() {
+    # $1 = existing trusted root, $2 = relative dir ("." allowed).
+    # Component-wise and fail-closed: any symlink component aborts; missing
+    # components are created with plain mkdir (never mkdir -p), and -L is
+    # checked BEFORE -e so dangling symlinks are caught.
+    ms_root_ok "$1" || return $?
+    local cur="$1" rest="$2" comp
+    if [ "$rest" = "." ]; then return 0; fi
+    while [ -n "$rest" ]; do
+        comp="${rest%%/*}"
+        if [ "$comp" = "$rest" ]; then rest=""; else rest="${rest#*/}"; fi
+        if [ -z "$comp" ]; then return 14; fi
+        cur="$cur/$comp"
+        if [ -L "$cur" ]; then return 13; fi
+        if [ -e "$cur" ]; then
+            if [ ! -d "$cur" ]; then return 14; fi
+        else
+            mkdir -- "$cur" 2>/dev/null || return 15
+            if [ -L "$cur" ]; then return 13; fi
+            if [ ! -d "$cur" ]; then return 14; fi
+        fi
+    done
+    return 0
+}
+
+ms_contained() {
+    # is path $2 inside root $1? (realpath -m: GNU coreutils)
+    local r p
+    r=$(realpath -m -- "$1" 2>/dev/null) || return 1
+    p=$(realpath -m -- "$2" 2>/dev/null) || return 1
+    case "$p" in
+        "$r"/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ms_file_hash() {
+    # print sha256 of $1, or "ABSENT"; rc 13 = symlink (incl. dangling),
+    # 14 = not a regular file, 15 = hash failure. -L is checked before -e.
+    local h
+    if [ -L "$1" ]; then return 13; fi
+    if [ ! -e "$1" ]; then printf 'ABSENT\n'; return 0; fi
+    if [ ! -f "$1" ]; then return 14; fi
+    h=$(sha256sum -- "$1" 2>/dev/null) || return 15
+    printf '%s\n' "$h" | cut -c1-64
+}
+
+ms_list_dir() {
+    # print "sha256  ./rel" lines for regular files under $1 (find does not
+    # follow symlinks); print an ABSENT sentinel if missing.
+    # rc 13 = symlinked dir, 14 = exists but not a directory.
+    if [ -L "$1" ]; then return 13; fi
+    if [ ! -e "$1" ]; then printf '__ABSENT__\n'; return 0; fi
+    if [ ! -d "$1" ]; then return 14; fi
+    cd "$1" && find . -type f -exec sha256sum -- {} +
+}
+
+ms_secure_install() {
+    # $1 staged source, $2 root, $3 relative destination, $4 expected source
+    # sha256, $5 expected destination sha256 (or ABSENT).
+    #
+    # New destinations are installed with an atomic hard-link create-or-fail.
+    # Existing destinations are first moved into a private work directory and
+    # the new file is then installed with the same no-clobber operation. Thus a
+    # destination which appears or changes during the operation is never
+    # overwritten. The old inode is re-hashed after the move and the new inode
+    # after installation; conflicts are rolled back where possible and the
+    # work directory is retained whenever both versions cannot be restored.
+    #
+    # The caller must take a complete pre-write snapshot before replacing an
+    # existing destination: the old work copy is removed only after a fully
+    # verified successful install. There is a short path-absent window during
+    # replacement; this is deliberately preferred over silently losing a
+    # concurrent writer's content. Returns 20 for a destination collision,
+    # 21 for a source hash mismatch, 22 for containment failure, and 23 for a
+    # detected concurrent modification/conflict.
+    local src="$1" root="$2" rel="$3" expected_src="$4" expected_dest="$5"
+    local dir base destdir dest work h actual old_actual rc conflict
+    dir="${rel%/*}"
+    if [ "$dir" = "$rel" ]; then dir="."; fi
+    base="${rel##*/}"
+    case "$expected_src" in *[!0-9a-f]*) return 21 ;; esac
+    if [ "${#expected_src}" -ne 64 ]; then return 21; fi
+    if [ "$expected_dest" != "ABSENT" ]; then
+        case "$expected_dest" in *[!0-9a-f]*) return 20 ;; esac
+        if [ "${#expected_dest}" -ne 64 ]; then return 20; fi
+    fi
+    ms_secure_mkdir_p "$root" "$dir" || return $?
+    destdir="$root"
+    if [ "$dir" != "." ]; then destdir="$root/$dir"; fi
+    dest="$destdir/$base"
+    if [ -L "$dest" ]; then return 13; fi
+    if [ -d "$dest" ]; then return 19; fi
+    work=$(mktemp -d "$destdir/.ms-install.XXXXXX") || return 16
+
+    # Verify the actual temporary inode, not merely the earlier staging hash.
+    if ! cp -- "$src" "$work/new"; then
+        rm -f -- "$work/new" 2>/dev/null || true
+        rmdir -- "$work" 2>/dev/null || true
+        return 17
+    fi
+    if h=$(ms_file_hash "$work/new"); then :; else
+        rc=$?
+        rm -f -- "$work/new" 2>/dev/null || true
+        rmdir -- "$work" 2>/dev/null || true
+        return "$rc"
+    fi
+    if [ "$h" != "$expected_src" ]; then
+        rm -f -- "$work/new" 2>/dev/null || true
+        rmdir -- "$work" 2>/dev/null || true
+        return 21
+    fi
+    if actual=$(ms_file_hash "$dest"); then :; else
+        rc=$?
+        rm -f -- "$work/new" 2>/dev/null || true
+        rmdir -- "$work" 2>/dev/null || true
+        return "$rc"
+    fi
+
+    if [ "$expected_dest" = "ABSENT" ]; then
+        if [ "$actual" != "ABSENT" ]; then
+            rm -f -- "$work/new" 2>/dev/null || true
+            rmdir -- "$work" 2>/dev/null || true
+            return 20
+        fi
+        ms_secure_mkdir_p "$root" "$dir" || { rc=$?; rm -f -- "$work/new" 2>/dev/null || true; rmdir -- "$work" 2>/dev/null || true; return "$rc"; }
+        ms_contained "$root" "$dest" || { rm -f -- "$work/new" 2>/dev/null || true; rmdir -- "$work" 2>/dev/null || true; return 22; }
+        if ln -- "$work/new" "$dest" 2>/dev/null; then
+            if actual=$(ms_file_hash "$dest"); then :; else actual="HASH-ERROR"; fi
+            if [ "$actual" = "$expected_src" ] && ms_contained "$root" "$dest"; then
+                rm -f -- "$work/new" 2>/dev/null || true
+                rmdir -- "$work" 2>/dev/null || true
+                return 0
+            fi
+            # Do not leave an unverified new destination behind. Preserve it
+            # in the private work directory for diagnosis instead of deleting it.
+            mv -- "$dest" "$work/conflicted" 2>/dev/null || true
+            printf 'memory-sync: unverified install preserved in %s\n' "$work" >&2
+            return 23
+        else
+            rc=$?
+            if [ -L "$dest" ]; then
+                printf 'memory-sync: symlink destination; source preserved in %s\n' "$work" >&2
+                return 13
+            fi
+            if [ -e "$dest" ]; then
+                printf 'memory-sync: destination appeared; source preserved in %s\n' "$work" >&2
+                return 20
+            fi
+            rm -f -- "$work/new" 2>/dev/null || true
+            rmdir -- "$work" 2>/dev/null || true
+            return 18
+        fi
+    fi
+
+    # Existing destination: compare, move aside, then create the new path
+    # without ever renaming over a path which may have been replaced.
+    if [ "$actual" != "$expected_dest" ]; then
+        rm -f -- "$work/new" 2>/dev/null || true
+        rmdir -- "$work" 2>/dev/null || true
+        return 20
+    fi
+    ms_secure_mkdir_p "$root" "$dir" || { rc=$?; rm -f -- "$work/new" 2>/dev/null || true; rmdir -- "$work" 2>/dev/null || true; return "$rc"; }
+    ms_contained "$root" "$dest" || { rm -f -- "$work/new" 2>/dev/null || true; rmdir -- "$work" 2>/dev/null || true; return 22; }
+    ms_contained "$root" "$work" || { rm -f -- "$work/new" 2>/dev/null || true; rmdir -- "$work" 2>/dev/null || true; return 22; }
+    if ! mv -- "$dest" "$work/old"; then
+        rm -f -- "$work/new" 2>/dev/null || true
+        rmdir -- "$work" 2>/dev/null || true
+        return 18
+    fi
+    if old_actual=$(ms_file_hash "$work/old"); then :; else old_actual="HASH-ERROR"; fi
+    if [ "$old_actual" != "$expected_dest" ]; then
+        # The old inode changed while being moved. Restore it without
+        # clobbering any new path which may have appeared meanwhile.
+        if ln -- "$work/old" "$dest" 2>/dev/null; then
+            rm -f -- "$work/new" "$work/old" 2>/dev/null || true
+            rmdir -- "$work" 2>/dev/null || true
+        else
+            printf 'memory-sync: conflicting old content preserved in %s\n' "$work" >&2
+        fi
+        return 23
+    fi
+
+    if ln -- "$work/new" "$dest" 2>/dev/null; then
+        conflict=0
+        if actual=$(ms_file_hash "$dest"); then :; else actual="HASH-ERROR"; fi
+        if [ "$actual" != "$expected_src" ]; then conflict=1; fi
+        if old_actual=$(ms_file_hash "$work/old"); then :; else old_actual="HASH-ERROR"; fi
+        if [ "$old_actual" != "$expected_dest" ]; then conflict=1; fi
+        if ! ms_contained "$root" "$dest"; then conflict=1; fi
+        if [ "$conflict" -eq 1 ]; then
+            # Preserve the new/current inode, then restore the old inode with
+            # no-clobber. If a third writer wins the restore race, its path is
+            # left untouched and all versions remain in the work directory.
+            mv -- "$dest" "$work/conflicted" 2>/dev/null || true
+            if ln -- "$work/old" "$dest" 2>/dev/null; then
+                printf 'memory-sync: concurrent modification; planned content preserved in %s\n' "$work" >&2
+            else
+                printf 'memory-sync: concurrent modification; all versions preserved in %s\n' "$work" >&2
+            fi
+            return 23
+        fi
+        # The complete pre-write snapshot held by cmd_sync preserves the old
+        # content, so the private work links can be removed after verification.
+        rm -f -- "$work/new" "$work/old" 2>/dev/null || true
+        rmdir -- "$work" 2>/dev/null || true
+        return 0
+    else
+        rc=$?
+        if [ -L "$dest" ]; then
+            printf 'memory-sync: symlink destination; old and new content preserved in %s\n' "$work" >&2
+            return 13
+        fi
+        if [ -e "$dest" ]; then
+            printf 'memory-sync: destination appeared; old and new content preserved in %s\n' "$work" >&2
+            return 20
+        fi
+        # No competing path: put the old inode back without overwriting
+        # anything, and only then discard the unused new work link.
+        if ln -- "$work/old" "$dest" 2>/dev/null; then
+            rm -f -- "$work/new" "$work/old" 2>/dev/null || true
+            rmdir -- "$work" 2>/dev/null || true
+        else
+            printf 'memory-sync: install failed; old and new content preserved in %s\n' "$work" >&2
+        fi
+        return 18
+    fi
+}
+
+ms_secure_install_noclobber() {
+    # $1 src, $2 root, $3 rel, $4 expected sha256.
+    # rc 0 = installed, or destination already present with identical content;
+    # rc 20 = collision (destination exists with different content — kept);
+    # other rc = unsafe/failed. Installation uses a hard link (atomic
+    # create-or-fail), never an overwriting rename.
+    local src="$1" root="$2" rel="$3" expected="$4" dir base destdir dest tmp h
+    dir="${rel%/*}"
+    if [ "$dir" = "$rel" ]; then dir="."; fi
+    base="${rel##*/}"
+    ms_secure_mkdir_p "$root" "$dir" || return $?
+    destdir="$root"
+    if [ "$dir" != "." ]; then destdir="$root/$dir"; fi
+    dest="$destdir/$base"
+    if [ -L "$dest" ]; then return 13; fi
+    ms_contained "$root" "$dest" || return 22
+    if [ -e "$dest" ]; then
+        if [ ! -f "$dest" ]; then return 14; fi
+        h=$(sha256sum -- "$dest" 2>/dev/null) || return 15
+        h=$(printf '%s' "$h" | cut -c1-64)
+        if [ "$h" = "$expected" ]; then return 0; fi
+        return 20
+    fi
+    tmp=$(mktemp "$destdir/.ms-install.XXXXXX") || return 16
+    if ! cp -- "$src" "$tmp"; then rm -f -- "$tmp"; return 17; fi
+    h=$(sha256sum -- "$tmp" 2>/dev/null) || { rm -f -- "$tmp"; return 15; }
+    h=$(printf '%s' "$h" | cut -c1-64)
+    if [ "$h" != "$expected" ]; then rm -f -- "$tmp"; return 21; fi
+    ms_contained "$root" "$dest" || { rm -f -- "$tmp"; return 22; }
+    if ln -- "$tmp" "$dest" 2>/dev/null; then
+        rm -f -- "$tmp"
+    else
+        # lost a create race — re-check the destination instead of overwriting
+        rm -f -- "$tmp"
+        if [ -L "$dest" ]; then return 13; fi
+        ms_contained "$root" "$dest" || return 22
+        if [ -e "$dest" ]; then
+            if [ ! -f "$dest" ]; then return 14; fi
+            h=$(sha256sum -- "$dest" 2>/dev/null) || return 15
+            h=$(printf '%s' "$h" | cut -c1-64)
+            if [ "$h" = "$expected" ]; then return 0; fi
+            return 20
+        fi
+        return 18
+    fi
+    ms_contained "$root" "$dest" || return 22
+    return 0
+}
+
+# Ship the helpers to the remote side (single implementation, both modes).
+secure_fn_src() {
+    declare -f ms_root_ok ms_ensure_root ms_secure_mkdir_p ms_contained \
+        ms_file_hash ms_list_dir ms_secure_install ms_secure_install_noclobber
+}
+
+# ---------------------------------------------------------------------------
+# Remote abstraction. In "local" mode the "remote" is a local directory.
+# Every value interpolated into a remote command string has been strictly
+# validated (safe charset, no quotes/metacharacters possible).
+# ---------------------------------------------------------------------------
+
+CLAUDE_DIR=""
+MEMORY_REMOTE_HOST=""
+MEMORY_REMOTE_PATH=""
+MEMORY_HOST_ID=""
+MEMORY_SSH_IDENTITY=""
+SSH_PORT=""
+SSH_CONNECT_TIMEOUT=""
+REMOTE_CURRENT=""
+REMOTE_INCOMING=""
+SSH_CMD=()
+SSH_RSH=""
+
+is_local_mode() { [[ "$MEMORY_REMOTE_HOST" == "local" ]]; }
+
+remote_sh() {
+    local cmd="$1"
+    if is_local_mode; then
+        bash -c "$cmd"
+    else
+        "${SSH_CMD[@]}" "$MEMORY_REMOTE_HOST" "$cmd"
+    fi
+}
+
+# secure_remote <cmd> — run a command that uses the ms_* helpers on the
+# remote side (shipped via declare -f); stdout/status pass through.
+secure_remote() {
+    remote_sh "$(secure_fn_src)
+$1"
+}
+
+REMOTE_FILE_HASH=""
+LOCAL_FILE_HASH=""
+
+# remote_file_hash <abs path> — set REMOTE_FILE_HASH ("" if absent); die on
+# symlink / non-regular / transport / hash failure.
+remote_file_hash() {
+    local rc out
+    REMOTE_FILE_HASH=""
+    if is_local_mode; then
+        if out="$(ms_file_hash "$1")"; then rc=0; else rc=$?; fi
+    else
+        if out="$(secure_remote "ms_file_hash '$1'")"; then rc=0; else rc=$?; fi
+    fi
+    case "$rc" in
+        0)
+            if [[ "$out" != "ABSENT" ]]; then REMOTE_FILE_HASH="$out"; fi
+            ;;
+        13) die "refusing symlink path: $1" ;;
+        14) die "refusing non-regular path: $1" ;;
+        *)  die "failed to check/hash path (rc=$rc): $1" ;;
+    esac
+    return 0
+}
+
+# local_file_hash <abs path> — same, always on the local filesystem.
+local_file_hash() {
+    local rc out
+    LOCAL_FILE_HASH=""
+    if out="$(ms_file_hash "$1")"; then rc=0; else rc=$?; fi
+    case "$rc" in
+        0)
+            if [[ "$out" != "ABSENT" ]]; then LOCAL_FILE_HASH="$out"; fi
+            ;;
+        13) die "refusing symlink path: $1" ;;
+        14) die "refusing non-regular path: $1" ;;
+        *)  die "failed to check/hash local path (rc=$rc): $1" ;;
+    esac
+    return 0
+}
+
+ensure_root() {
+    # $1 = MEMORY_REMOTE_PATH; create if absent (ancestors trusted), verify.
+    local root="$1" rc
+    if is_local_mode; then
+        if [[ -L "$root" ]]; then die "remote root is a symlink: $root"; fi
+        if [[ ! -d "$root" ]]; then
+            mkdir -p -- "$root" || die "cannot create remote root: $root"
+        fi
+        if [[ -L "$root" ]]; then die "remote root is a symlink: $root"; fi
+        if [[ ! -d "$root" ]]; then die "remote root is not a directory: $root"; fi
+        return 0
+    fi
+    if secure_remote "ms_ensure_root '$root'"; then return 0; else rc=$?; fi
+    die "cannot create/verify remote root (rc=$rc): $root"
+}
+
+secure_mkdir_p() {
+    # $1 root, $2 relative dir — component-wise fail-closed creation; dies on
+    # any symlink or failure.
+    local root="$1" rel="$2" rc
+    if [[ "$root" == "$MEMORY_REMOTE_PATH" && "$MEMORY_REMOTE_HOST" != "local" ]]; then
+        if secure_remote "ms_secure_mkdir_p '$root' '$rel'"; then return 0; else rc=$?; fi
+    else
+        if ms_secure_mkdir_p "$root" "$rel"; then return 0; else rc=$?; fi
+    fi
+    die "unsafe or failed directory creation (rc=$rc): '$rel' under '$root' — possible symlink"
+}
+
+try_mkdir() {
+    # exclusive mkdir of $2 under root $1.
+    # rc 0 = created, 1 = destination exists (retry collision), 2 = other failure.
+    local root="$1" rel="$2"
+    if is_local_mode; then
+        if mkdir -- "$root/$rel" 2>/dev/null; then return 0; fi
+        if [ -e "$root/$rel" ] || [ -L "$root/$rel" ]; then return 1; fi
+        return 2
+    fi
+    if secure_remote "mkdir -- '$root/$rel'" 2>/dev/null; then return 0; fi
+    if secure_remote "test -e '$root/$rel' || test -L '$root/$rel'" 2>/dev/null; then return 1; fi
+    return 2
+}
+
+REMOTE_STAGE=""
+
+setup_remote_stage() {
+    # exclusive remote staging dir (ssh mode only) used to ship verified
+    # staged files before remote-side secure installs
+    local out rc
+    if out="$(secure_remote "mktemp -d '$MEMORY_REMOTE_PATH/.ms-stage.XXXXXX'")"; then rc=0; else rc=$?; fi
+    if [[ $rc -ne 0 || -z "$out" ]]; then die "failed to create remote staging directory (rc=$rc)"; fi
+    REMOTE_STAGE="$out"
+}
+
+fetch_remote_file() {
+    # $1 absolute remote path, $2 local destination (inside STAGE_DIR only)
+    local src="$1" dst="$2" rc out
+    mkdir -p -- "$(dirname -- "$dst")"
+    if is_local_mode; then
+        if [[ -L "$src" ]]; then die "remote source is a symlink: $src"; fi
+        if [[ ! -f "$src" ]]; then die "remote source disappeared after planning: $src"; fi
+        cp -- "$src" "$dst" || die "failed to fetch remote file: $src"
+        return 0
+    fi
+    if out="$(secure_remote "ms_file_hash '$src'")"; then rc=0; else rc=$?; fi
+    case "$rc" in
+        0)
+            if [[ "$out" == "ABSENT" ]]; then die "remote source disappeared after planning: $src"; fi
+            ;;
+        13) die "remote source is a symlink: $src" ;;
+        14) die "remote source is not a regular file: $src" ;;
+        *)  die "failed to check remote source (rc=$rc): $src" ;;
+    esac
+    rsync -e "$SSH_RSH" --protect-args -- "$MEMORY_REMOTE_HOST:$src" "$dst" \
+        || die "failed to fetch remote file: $src"
+    if [[ ! -f "$dst" ]]; then die "remote fetch produced no file: $src"; fi
+}
+
+install_staged() {
+    # $1 local staged source file, $2 destination root, $3 relative dest path,
+    # $4 expected source sha256 (computed from the staged file when omitted),
+    # $5 expected destination sha256 or ABSENT (default: ABSENT).
+    # The secure primitive verifies the temporary inode before installation
+    # and rechecks both inodes afterwards; this post-check is defense in depth.
+    local src="$1" root="$2" rel="$3" expected="${4:-}" expected_dest="${5:-ABSENT}" rc h d
+    if [[ -z "$expected" ]]; then
+        if ! expected="$(sha256_file "$src")"; then die "failed to hash staged source: $rel"; fi
+    fi
+    if [[ "$root" == "$MEMORY_REMOTE_PATH" && "$MEMORY_REMOTE_HOST" != "local" ]]; then
+        if [[ -z "$REMOTE_STAGE" ]]; then die "remote staging not initialized"; fi
+        d="$(dirname -- "$rel")"
+        secure_mkdir_p "$MEMORY_REMOTE_PATH" "${REMOTE_STAGE#"$MEMORY_REMOTE_PATH"/}/$d"
+        rsync -e "$SSH_RSH" --protect-args -- "$src" "$MEMORY_REMOTE_HOST:$REMOTE_STAGE/$rel" \
+            || die "failed to ship staged file to remote stage: $rel"
+        if secure_remote "ms_secure_install '$REMOTE_STAGE/$rel' '$root' '$rel' '$expected' '$expected_dest'"; then rc=0; else rc=$?; fi
+        if [[ $rc -ne 0 ]]; then
+            die "remote secure install failed (rc=$rc): '$rel' — destination/source conflict or unsafe path; preserved work is not overwritten"
+        fi
+        remote_file_hash "$root/$rel"
+        if [[ "$REMOTE_FILE_HASH" != "$expected" ]]; then
+            die "verification failed after remote install: $rel"
+        fi
+        return 0
+    fi
+    if ms_secure_install "$src" "$root" "$rel" "$expected" "$expected_dest"; then rc=0; else rc=$?; fi
+    if [[ $rc -ne 0 ]]; then
+        die "secure install failed (rc=$rc): '$rel' under '$root' — destination/source conflict or unsafe path; preserved work is not overwritten"
+    fi
+    if ! h="$(sha256_file "$root/$rel")"; then die "failed to verify installed file: $rel"; fi
+    if [[ "$h" != "$expected" ]]; then die "verification failed after install: $rel"; fi
+}
+
+# ---------------------------------------------------------------------------
+# Config parsing (side-effect free: no eval, no sourcing, no execution)
+# ---------------------------------------------------------------------------
+
+CONFIG_KEYS="CLAUDE_DIR MEMORY_REMOTE_HOST MEMORY_REMOTE_PATH MEMORY_HOST_ID MEMORY_SSH_IDENTITY SSH_PORT SSH_CONNECT_TIMEOUT"
+
+load_config() {
+    [[ -f "$CONFIG_FILE" ]] || die "not configured (no config at $CONFIG_FILE)"
+    local line key value
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        # trim leading/trailing whitespace
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+        case "$line" in \#*) continue ;; esac # full-line comments only
+        [[ "$line" == *=* ]] || die "invalid config line (expected KEY=VALUE): $line"
+        key="${line%%=*}"
+        value="${line#*=}"
+        value="${value#"${value%%[![:space:]]*}"}"
+        value="${value%"${value##*[![:space:]]}"}"
+        value="${value#\"}"; value="${value%\"}"
+        value="${value#\'}"; value="${value%\'}"
+        # Expand $HOME only — never eval, never execute.
+        value="${value//\$HOME/$HOME}"
+        value="${value//\$\{HOME\}/$HOME}"
+        local known=0 k
+        for k in $CONFIG_KEYS; do
+            if [[ "$key" == "$k" ]]; then known=1; break; fi
+        done
+        [[ "$known" == 1 ]] || die "unknown config key '$key' in $CONFIG_FILE"
+        # Reject whitespace/control characters inside values (strict).
+        [[ "$value" =~ [[:space:][:cntrl:]] ]] && die "unsafe characters in config value for $key"
+        printf -v "$key" '%s' "$value"
+    done < "$CONFIG_FILE"
+
+    # --- strict validation, before any write anywhere ---
+    [[ -n "$CLAUDE_DIR" ]] || die "CLAUDE_DIR not set in $CONFIG_FILE"
+    CLAUDE_DIR="${CLAUDE_DIR/#\~/$HOME}"
+    [[ "$CLAUDE_DIR" == /* ]] || die "CLAUDE_DIR must be an absolute path"
+    [[ -L "$CLAUDE_DIR" ]] && die "CLAUDE_DIR must not be a symlink"
+    [[ -d "$CLAUDE_DIR" ]] || die "CLAUDE_DIR is not a directory: $CLAUDE_DIR"
+
+    [[ -n "$MEMORY_REMOTE_HOST" ]] || die "MEMORY_REMOTE_HOST not set in $CONFIG_FILE"
+    if [[ "$MEMORY_REMOTE_HOST" != "local" ]]; then
+        # production form: user@host, conservative charset only; host labels
+        # may not be empty, start/end with a dot or dash, or contain '..'
+        [[ "$MEMORY_REMOTE_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*@[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]] \
+            || die "unsafe MEMORY_REMOTE_HOST (expected 'local' or user@host): $MEMORY_REMOTE_HOST"
+    fi
+
+    [[ -n "$MEMORY_REMOTE_PATH" ]] || die "MEMORY_REMOTE_PATH not set in $CONFIG_FILE"
+    [[ "$MEMORY_REMOTE_PATH" == /* ]] || die "MEMORY_REMOTE_PATH must be an absolute path"
+    while [[ "$MEMORY_REMOTE_PATH" == */ && "$MEMORY_REMOTE_PATH" != "/" ]]; do
+        MEMORY_REMOTE_PATH="${MEMORY_REMOTE_PATH%/}"
+    done
+    [[ "$MEMORY_REMOTE_PATH" != "/" ]] || die "MEMORY_REMOTE_PATH must not be the root directory /"
+    local -a comps
+    IFS='/' read -r -a comps <<< "${MEMORY_REMOTE_PATH#/}"
+    local c
+    for c in "${comps[@]}"; do
+        is_abs_path_component "$c" || die "unsafe component '$c' in MEMORY_REMOTE_PATH"
+    done
+
+    [[ -n "$MEMORY_HOST_ID" ]] || die "MEMORY_HOST_ID not set in $CONFIG_FILE"
+    is_safe_component "$MEMORY_HOST_ID" || die "unsafe MEMORY_HOST_ID: $MEMORY_HOST_ID"
+
+    if [[ -n "$MEMORY_SSH_IDENTITY" ]]; then
+        [[ "$MEMORY_SSH_IDENTITY" == /* ]] || die "MEMORY_SSH_IDENTITY must be an absolute path"
+        [[ -L "$MEMORY_SSH_IDENTITY" ]] && die "MEMORY_SSH_IDENTITY must not be a symlink"
+        [[ -f "$MEMORY_SSH_IDENTITY" ]] || die "MEMORY_SSH_IDENTITY is not a regular file: $MEMORY_SSH_IDENTITY"
+        IFS='/' read -r -a comps <<< "${MEMORY_SSH_IDENTITY#/}"
+        for c in "${comps[@]}"; do
+            is_abs_path_component "$c" || die "unsafe component '$c' in MEMORY_SSH_IDENTITY"
+        done
+    fi
+
+    SSH_PORT="${SSH_PORT:-22}"
+    [[ "$SSH_PORT" =~ ^[0-9]+$ ]] && (( SSH_PORT >= 1 && SSH_PORT <= 65535 )) \
+        || die "SSH_PORT must be an integer between 1 and 65535"
+    SSH_CONNECT_TIMEOUT="${SSH_CONNECT_TIMEOUT:-10}"
+    [[ "$SSH_CONNECT_TIMEOUT" =~ ^[0-9]+$ ]] && (( SSH_CONNECT_TIMEOUT >= 1 && SSH_CONNECT_TIMEOUT <= 300 )) \
+        || die "SSH_CONNECT_TIMEOUT must be an integer between 1 and 300"
+
+    REMOTE_CURRENT="$MEMORY_REMOTE_PATH/current"
+    REMOTE_INCOMING="$MEMORY_REMOTE_PATH/incoming/$MEMORY_HOST_ID"
+
+    SSH_CMD=(ssh)
+    [[ -n "$MEMORY_SSH_IDENTITY" ]] && SSH_CMD+=(-i "$MEMORY_SSH_IDENTITY")
+    SSH_CMD+=(-p "$SSH_PORT"
+        -o BatchMode=yes
+        -o StrictHostKeyChecking=yes
+        -o IdentitiesOnly=yes
+        -o "ConnectTimeout=$SSH_CONNECT_TIMEOUT")
+    SSH_RSH="${SSH_CMD[*]}"
+}
+
+# ---------------------------------------------------------------------------
+# Locking (apply only; the lock file is never unlinked) and cleanup
+# ---------------------------------------------------------------------------
+
+STAGE_DIR=""
+BASE_STAGE=""
+SNAP_IN_PROGRESS=""
+
+cleanup() {
+    if [[ -n "${STAGE_DIR:-}" ]]; then rm -rf -- "$STAGE_DIR" 2>/dev/null || true; fi
+    if [[ -n "${BASE_STAGE:-}" ]]; then rm -rf -- "$BASE_STAGE" 2>/dev/null || true; fi
+    if [[ -n "${SNAP_IN_PROGRESS:-}" && -n "${MEMORY_REMOTE_PATH:-}" ]]; then
+        # remove an incomplete snapshot (one that never got its .complete marker)
+        if [[ "${MEMORY_REMOTE_HOST:-}" == "local" ]]; then
+            rm -rf -- "${MEMORY_REMOTE_PATH:?}/$SNAP_IN_PROGRESS" 2>/dev/null || true
+        else
+            remote_sh "rm -rf -- '${MEMORY_REMOTE_PATH:?}/$SNAP_IN_PROGRESS'" 2>/dev/null || true
+        fi
+    fi
+    if [[ -n "${REMOTE_STAGE:-}" ]]; then
+        if [[ "${MEMORY_REMOTE_HOST:-}" == "local" ]]; then
+            rm -rf -- "$REMOTE_STAGE" 2>/dev/null || true
+        else
+            remote_sh "rm -rf -- '$REMOTE_STAGE'" 2>/dev/null || true
+        fi
+    fi
+    return 0
+}
+trap cleanup EXIT
+
+acquire_lock() {
+    mkdir -p -- "$CONFIG_DIR"
+    exec 9>>"$LOCK_FILE"
+    if ! flock -n 9; then
+        die "another memory-sync --apply is running (lock held: $LOCK_FILE)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# collect
+# ---------------------------------------------------------------------------
+
+declare -a COLLECT_PATHS=()
+declare -a COLLECT_HASHES=()
+
+parse_collect_allow() {
+    [[ -f "$COLLECT_ALLOW_FILE" ]] || die "no $COLLECT_ALLOW_FILE (create it with: sha256sum <file> lines)"
+    local line hash path re='^([0-9a-f]{64})  (.+)$'
+    local -A seen=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+        case "$line" in \#*) continue ;; esac
+        [[ "$line" =~ $re ]] || die "invalid collect.allow line (expected '<64-hex-sha256>  <path>'): $line"
+        hash="${BASH_REMATCH[1]}"
+        path="${BASH_REMATCH[2]}"
+        validate_rel_path "$path" || die "unsafe or unapproved path in collect.allow: $path"
+        [[ -z "${seen[$path]:-}" ]] || die "duplicate path in collect.allow: $path"
+        seen[$path]=1
+        COLLECT_PATHS+=("$path")
+        COLLECT_HASHES+=("$hash")
+    done < "$COLLECT_ALLOW_FILE"
+    [[ ${#COLLECT_PATHS[@]} -gt 0 ]] || die "collect.allow is empty"
+}
+
+# collect_preflight — verify each approved file locally (fatal on hash
+# failure). Prints one status line per entry; sets the COLLECT_* counters.
+COLLECT_STALE=0
+COLLECT_MISSING=0
+COLLECT_UNSAFE=0
+declare -a COLLECT_OK_PATHS=()
+declare -a COLLECT_OK_HASHES=()
+
+collect_preflight() {
+    COLLECT_STALE=0; COLLECT_MISSING=0; COLLECT_UNSAFE=0
+    COLLECT_OK_PATHS=(); COLLECT_OK_HASHES=()
+    local i path hash full actual
+    for i in "${!COLLECT_PATHS[@]}"; do
+        path="${COLLECT_PATHS[$i]}"
+        hash="${COLLECT_HASHES[$i]}"
+        full="$CLAUDE_DIR/$path"
+        if [[ -L "$full" ]]; then
+            echo "UNSAFE   $path  (symlink — refusing)"
+            COLLECT_UNSAFE=$((COLLECT_UNSAFE + 1))
+            continue
+        fi
+        if [[ ! -e "$full" ]]; then
+            echo "MISSING  $path  approved=$hash (not recreated)"
+            COLLECT_MISSING=$((COLLECT_MISSING + 1))
+            continue
+        fi
+        if ! check_no_symlinks "$CLAUDE_DIR" "$path"; then
+            echo "UNSAFE   $path  (symlink in parent — refusing)"
+            COLLECT_UNSAFE=$((COLLECT_UNSAFE + 1))
+            continue
+        fi
+        if [[ ! -f "$full" ]]; then
+            echo "UNSAFE   $path  (not a regular file — refusing)"
+            COLLECT_UNSAFE=$((COLLECT_UNSAFE + 1))
+            continue
+        fi
+        if ! actual="$(sha256_file "$full")"; then
+            die "failed to hash approved file: $path"
+        fi
+        if [[ "$actual" == "$hash" ]]; then
+            echo "OK       $path  $actual"
+            COLLECT_OK_PATHS+=("$path")
+            COLLECT_OK_HASHES+=("$hash")
+        else
+            echo "STALE    $path  approved=$hash actual=$actual"
+            COLLECT_STALE=$((COLLECT_STALE + 1))
+        fi
+    done
+}
+
+cmd_collect() {
+    load_config
+    parse_collect_allow
+
+    if [[ "$MODE" == "dry" ]]; then
+        echo "memory-sync collect (dry-run) — no writes, no network"
+        collect_preflight
+        echo "summary: ${#COLLECT_OK_PATHS[@]} ok, $COLLECT_STALE stale, $COLLECT_MISSING missing, $COLLECT_UNSAFE unsafe"
+        if (( COLLECT_STALE > 0 || COLLECT_UNSAFE > 0 || COLLECT_MISSING > 0 )); then
+            exit 1
+        fi
+        return 0
+    fi
+
+    # ---- apply ----
+    # Take the persistent lock before gathering any source state. Config and
+    # allow-list parsing above are side-effect free; all source hashing now
+    # happens under the same lock as staging and installation.
+    acquire_lock
+    collect_preflight
+    if (( COLLECT_STALE > 0 || COLLECT_UNSAFE > 0 )); then
+        die "stale or unsafe approved files — aborting before any transfer (re-approve with updated hashes)"
+    fi
+    if (( COLLECT_MISSING > 0 )); then
+        warn "$COLLECT_MISSING approved file(s) missing locally — reported above, skipped (never recreated)"
+    fi
+    if (( ${#COLLECT_OK_PATHS[@]} == 0 )); then die "nothing approved and present to collect"; fi
+
+    # Stage + rehash + JSON manifest in a private staging dir; every staged
+    # copy is re-hashed against the approved hash BEFORE any destination write.
+    STAGE_DIR="$(mktemp -d "$CONFIG_DIR/.staging.XXXXXX")"
+    local i path hash full staged actual size rc
+    local -a files=() manifest_entries=()
+    local -A STAGED_HASH=()
+    local manifest
+    manifest="manifest-$(date -u +%Y%m%dT%H%M%SZ)-$$.json"
+    for i in "${!COLLECT_OK_PATHS[@]}"; do
+        path="${COLLECT_OK_PATHS[$i]}"
+        hash="${COLLECT_OK_HASHES[$i]}"
+        full="$CLAUDE_DIR/$path"
+        mkdir -p -- "$STAGE_DIR/$(dirname -- "$path")"
+        cp -- "$full" "$STAGE_DIR/$path" || die "failed to stage: $path"
+        staged="$STAGE_DIR/$path"
+        if ! actual="$(sha256_file "$staged")"; then die "failed to hash staged copy: $path"; fi
+        [[ "$actual" == "$hash" ]] || die "staged copy of $path hashes differently — aborting"
+        size="$(wc -c < "$staged")"
+        size="${size//[[:space:]]/}"
+        manifest_entries+=("    {\"path\": \"$path\", \"sha256\": \"$hash\", \"size\": $size}")
+        STAGED_HASH[$path]="$hash"
+        files+=("$path")
+    done
+    {
+        echo "{"
+        echo "  \"host\": \"$MEMORY_HOST_ID\","
+        echo "  \"generated\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\","
+        echo "  \"files\": ["
+        local j
+        for j in "${!manifest_entries[@]}"; do
+            if (( j < ${#manifest_entries[@]} - 1 )); then
+                printf '%s,\n' "${manifest_entries[$j]}"
+            else
+                printf '%s\n' "${manifest_entries[$j]}"
+            fi
+        done
+        echo "  ]"
+        echo "}"
+    } > "$STAGE_DIR/$manifest"
+    if ! actual="$(sha256_file "$STAGE_DIR/$manifest")"; then die "failed to hash manifest"; fi
+    STAGED_HASH[$manifest]="$actual"
+    files+=("$manifest")
+
+    ensure_root "$MEMORY_REMOTE_PATH"
+    local inc_rel="incoming/$MEMORY_HOST_ID"
+    secure_mkdir_p "$MEMORY_REMOTE_PATH" "$inc_rel"
+
+    if [[ "$MEMORY_REMOTE_HOST" != "local" ]]; then
+        # ship the verified staging tree to an exclusive remote staging dir
+        # (one-way rsync, no delete); remote-side secure no-clobber installs
+        # below provide the real no-overwrite guarantee.
+        setup_remote_stage
+        local -a rsync_args=(-r --ignore-existing --safe-links --no-links --protect-args --from0 --files-from=- -e "$SSH_RSH")
+        printf '%s\0' "${files[@]}" | rsync "${rsync_args[@]}" "$STAGE_DIR/" "$MEMORY_REMOTE_HOST:$REMOTE_STAGE/" \
+            || die "rsync transfer to remote staging failed"
+    fi
+
+    # Install each verified staged file with atomic no-clobber semantics.
+    local collisions=0
+    for i in "${!files[@]}"; do
+        path="${files[$i]}"
+        hash="${STAGED_HASH[$path]}"
+        if is_local_mode; then
+            if ms_secure_install_noclobber "$STAGE_DIR/$path" "$MEMORY_REMOTE_PATH" "$inc_rel/$path" "$hash"; then rc=0; else rc=$?; fi
+        else
+            if secure_remote "ms_secure_install_noclobber '$REMOTE_STAGE/$path' '$MEMORY_REMOTE_PATH' '$inc_rel/$path' '$hash'"; then rc=0; else rc=$?; fi
+        fi
+        case "$rc" in
+            0)
+                echo "COLLECTED  $path  $hash"
+                ;;
+            20)
+                echo "COLLISION  $path  (remote already had different content; kept remote)" >&2
+                collisions=$((collisions + 1))
+                ;;
+            13|14)
+                die "unsafe destination (symlink or non-regular): $inc_rel/$path"
+                ;;
+            *)
+                die "secure install failed (rc=$rc): $inc_rel/$path"
+                ;;
+        esac
+    done
+
+    # Verify remote hashes (fatal on enumeration failure); report collisions.
+    remote_list_hashes "$REMOTE_INCOMING"
+    local -A remote_hashes=()
+    local h p
+    while IFS=$'\t' read -r h p; do
+        if [[ -n "$h" ]]; then remote_hashes[$p]="$h"; fi
+    done <<< "$LIST_OUT"
+    for i in "${!files[@]}"; do
+        path="${files[$i]}"
+        hash="${STAGED_HASH[$path]}"
+        if [[ -z "${remote_hashes[$path]:-}" ]]; then
+            echo "MISSING-REMOTE  $path  (not present after transfer)" >&2
+            collisions=$((collisions + 1))
+        elif [[ "${remote_hashes[$path]}" != "$hash" ]]; then
+            echo "COLLISION  $path  (remote content differs after transfer)" >&2
+            collisions=$((collisions + 1))
+        fi
+    done
+    if (( collisions > 0 )); then
+        die "$collisions collision(s)/verification failure(s) — remote kept its existing content (no overwrite)"
+    fi
+    echo "collect apply complete: ${#files[@]} file(s) -> $REMOTE_INCOMING"
+}
+
+# ---------------------------------------------------------------------------
+# sync
+# ---------------------------------------------------------------------------
+
+declare -a SYNC_APPROVED=()
+declare -A APPROVED=()
+
+parse_sync_allow() {
+    [[ -f "$SYNC_ALLOW_FILE" ]] || die "no $SYNC_ALLOW_FILE (one approved relative path per line)"
+    local line path
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        line="${line%"${line##*[![:space:]]}"}"
+        [[ -z "$line" ]] && continue
+        case "$line" in \#*) continue ;; esac
+        path="$line"
+        validate_rel_path "$path" || die "unsafe or unapproved path in sync.allow: $path"
+        [[ -z "${APPROVED[$path]:-}" ]] || die "duplicate path in sync.allow: $path"
+        APPROVED[$path]=1
+        SYNC_APPROVED+=("$path")
+    done < "$SYNC_ALLOW_FILE"
+    [[ ${#SYNC_APPROVED[@]} -gt 0 ]] || die "sync.allow is empty"
+}
+
+# State gathered for the candidate paths.
+declare -A L_HASH=() B_HASH=() R_HASH=()
+declare -A CANDIDATE=()
+
+# gather_state — fill L_HASH / B_HASH / R_HASH for every candidate path.
+# Candidates = approved paths + paths present in base + paths present remotely.
+# ANY enumeration or hash failure is fatal (fail-closed); -L is checked before
+# -e so dangling symlinks are never mistaken for absent files.
+gather_state() {
+    local h p full
+    local_list_hashes "$BASE_DIR"
+    while IFS=$'\t' read -r h p; do
+        if [[ -z "$h" ]]; then continue; fi
+        if ! validate_rel_path "$p"; then continue; fi
+        B_HASH[$p]="$h"
+        CANDIDATE[$p]=1
+    done <<< "$LIST_OUT"
+    remote_list_hashes "$REMOTE_CURRENT"
+    while IFS=$'\t' read -r h p; do
+        if [[ -z "$h" ]]; then continue; fi
+        if ! validate_rel_path "$p"; then continue; fi
+        R_HASH[$p]="$h"
+        CANDIDATE[$p]=1
+    done <<< "$LIST_OUT"
+    for p in "${SYNC_APPROVED[@]}"; do
+        CANDIDATE[$p]=1
+    done
+    for p in "${!CANDIDATE[@]}"; do
+        full="$CLAUDE_DIR/$p"
+        if [[ -L "$full" ]]; then die "symlink at tracked path (refusing): $p"; fi
+        if [[ -e "$full" ]]; then
+            if [[ ! -f "$full" ]]; then die "not a regular file at tracked path: $p"; fi
+            if ! check_no_symlinks "$CLAUDE_DIR" "$p"; then die "symlink in parent of tracked path: $p"; fi
+            if ! h="$(sha256_file "$full")"; then die "failed to hash local file: $p"; fi
+            L_HASH[$p]="$h"
+        fi
+    done
+}
+
+# Plan buckets.
+declare -a PLAN_PUSH=() PLAN_PULL=() PLAN_BASE=() PLAN_CONFLICT=() PLAN_IGNORED=() PLAN_OK=()
+declare -A CONFLICT_REASON=() ACTION_REASON=()
+
+compute_plan() {
+    PLAN_PUSH=(); PLAN_PULL=(); PLAN_BASE=(); PLAN_CONFLICT=(); PLAN_IGNORED=(); PLAN_OK=()
+    CONFLICT_REASON=(); ACTION_REASON=()
+    local p l b r
+    for p in "${!CANDIDATE[@]}"; do
+        l="${L_HASH[$p]:-}"; b="${B_HASH[$p]:-}"; r="${R_HASH[$p]:-}"
+        if [[ -z "${APPROVED[$p]:-}" ]]; then
+            if [[ -n "$l$b$r" ]]; then PLAN_IGNORED+=("$p"); fi
+            continue
+        fi
+        if [[ -n "$b" && ( -z "$l" || -z "$r" ) ]]; then
+            PLAN_CONFLICT+=("$p")
+            if [[ -z "$l" && -z "$r" ]]; then
+                CONFLICT_REASON[$p]="deleted on both sides (deletions are never propagated)"
+            elif [[ -z "$l" ]]; then
+                CONFLICT_REASON[$p]="deleted locally (deletions are never propagated)"
+            else
+                CONFLICT_REASON[$p]="deleted remotely (deletions are never propagated)"
+            fi
+        elif [[ -z "$b" && -n "$l" && -n "$r" && "$l" != "$r" ]]; then
+            PLAN_CONFLICT+=("$p"); CONFLICT_REASON[$p]="created on both sides with different content"
+        elif [[ -n "$b" && -n "$l" && -n "$r" && "$l" != "$b" && "$r" != "$b" && "$l" != "$r" ]]; then
+            PLAN_CONFLICT+=("$p"); CONFLICT_REASON[$p]="changed on both sides differently"
+        elif [[ -z "$b" && -n "$l" && -z "$r" ]]; then
+            PLAN_PUSH+=("$p"); ACTION_REASON[$p]="new local file"
+        elif [[ -z "$b" && -z "$l" && -n "$r" ]]; then
+            PLAN_PULL+=("$p"); ACTION_REASON[$p]="new remote file"
+        elif [[ -z "$b" && -n "$l" && -n "$r" ]]; then
+            PLAN_BASE+=("$p"); ACTION_REASON[$p]="same new file on both sides"
+        elif [[ "$l" == "$b" && "$r" == "$b" ]]; then
+            PLAN_OK+=("$p")
+        elif [[ "$l" != "$b" && "$r" == "$b" ]]; then
+            PLAN_PUSH+=("$p"); ACTION_REASON[$p]="local changed"
+            PLAN_BASE+=("$p")
+        elif [[ "$r" != "$b" && "$l" == "$b" ]]; then
+            PLAN_PULL+=("$p"); ACTION_REASON[$p]="remote changed"
+            PLAN_BASE+=("$p")
+        else
+            # l != b, r != b, l == r
+            PLAN_BASE+=("$p"); ACTION_REASON[$p]="both sides changed identically"
+        fi
+    done
+}
+
+print_plan() {
+    local p
+    for p in "${PLAN_PUSH[@]}"; do echo "would-push   $p  (${ACTION_REASON[$p]})"; done
+    for p in "${PLAN_PULL[@]}"; do echo "would-pull   $p  (${ACTION_REASON[$p]})"; done
+    for p in "${PLAN_BASE[@]}"; do
+        if [[ -n "${ACTION_REASON[$p]:-}" ]]; then
+            echo "base-update  $p  (${ACTION_REASON[$p]})"
+        else
+            echo "base-update  $p"
+        fi
+    done
+    for p in "${PLAN_CONFLICT[@]}"; do echo "CONFLICT     $p  (${CONFLICT_REASON[$p]})"; done
+    for p in "${PLAN_IGNORED[@]}"; do echo "ignored      $p  (not in sync.allow)"; done
+    for p in "${PLAN_OK[@]}"; do echo "in-sync      $p"; done
+    echo "summary: ${#PLAN_PUSH[@]} push, ${#PLAN_PULL[@]} pull, ${#PLAN_BASE[@]} base-update, ${#PLAN_CONFLICT[@]} conflict, ${#PLAN_IGNORED[@]} ignored, ${#PLAN_OK[@]} in-sync"
+}
+
+cmd_sync() {
+    load_config
+    parse_sync_allow
+
+    if [[ "$MODE" == "dry" ]]; then
+        gather_state
+        compute_plan
+        echo "memory-sync sync (dry-run) — reads remote, writes nothing"
+        print_plan
+        if (( ${#PLAN_CONFLICT[@]} > 0 )); then
+            exit 1
+        fi
+        return 0
+    fi
+
+    # ---- apply ----
+    # Lock BEFORE gathering: the plan is computed under the lock (replan under
+    # lock), so a stale pre-lock plan can never drive writes.
+    acquire_lock
+    gather_state
+    compute_plan
+    if (( ${#PLAN_CONFLICT[@]} > 0 )); then
+        print_plan >&2
+        die "${#PLAN_CONFLICT[@]} conflict(s)/deletion(s) — aborting apply; no changes made (deletions are never propagated)"
+    fi
+    print_plan
+
+    STAGE_DIR="$(mktemp -d "$CONFIG_DIR/.sync-staging.XXXXXX")"
+    local -A LOCAL_STAGED=() REMOTE_STAGED=() PULLED=() BASE_EXPECTED=()
+    local p h expected was_present
+    local -a snap_local=() snap_remote=()
+
+    for p in "${SYNC_APPROVED[@]}"; do
+        if [[ -n "${L_HASH[$p]:-}" ]]; then snap_local+=("$p"); fi
+        if [[ -n "${R_HASH[$p]:-}" ]]; then snap_remote+=("$p"); fi
+    done
+
+    ensure_root "$MEMORY_REMOTE_PATH"
+    if [[ "$MEMORY_REMOTE_HOST" != "local" ]]; then setup_remote_stage; fi
+
+    # --- stage + verify every source BEFORE any destination write ---
+    for p in "${snap_local[@]}"; do
+        if [[ -L "$CLAUDE_DIR/$p" ]]; then die "local source is a symlink: $p"; fi
+        if [[ ! -f "$CLAUDE_DIR/$p" ]]; then die "local source disappeared after planning: $p"; fi
+        if ! check_no_symlinks "$CLAUDE_DIR" "$p"; then die "symlink in parent of local source: $p"; fi
+        mkdir -p -- "$STAGE_DIR/local/$(dirname -- "$p")"
+        cp -- "$CLAUDE_DIR/$p" "$STAGE_DIR/local/$p" || die "failed to stage local file: $p"
+        if ! h="$(sha256_file "$STAGE_DIR/local/$p")"; then die "failed to hash staged file: $p"; fi
+        if [[ "$h" != "${L_HASH[$p]}" ]]; then
+            die "local file changed after planning (expected ${L_HASH[$p]}, found $h): $p — aborting before any write"
+        fi
+        LOCAL_STAGED[$p]="$STAGE_DIR/local/$p"
+    done
+    for p in "${snap_remote[@]}"; do
+        fetch_remote_file "$REMOTE_CURRENT/$p" "$STAGE_DIR/remote/$p"
+        if ! h="$(sha256_file "$STAGE_DIR/remote/$p")"; then die "failed to hash staged remote file: $p"; fi
+        if [[ "$h" != "${R_HASH[$p]}" ]]; then
+            die "remote file changed after planning (expected ${R_HASH[$p]}, found $h): $p — aborting before any write"
+        fi
+        REMOTE_STAGED[$p]="$STAGE_DIR/remote/$p"
+    done
+
+    # --- snapshots: exclusive creation, verified staged sources only,
+    # --- .complete marker written last (a dir without it is incomplete) ---
+    if (( ${#snap_local[@]} > 0 || ${#snap_remote[@]} > 0 )); then
+        secure_mkdir_p "$MEMORY_REMOTE_PATH" "snapshots"
+        local snap_base n snap_rel rc
+        snap_base="$(date -u +%Y%m%dT%H%M%SZ)-$MEMORY_HOST_ID"
+        n=0
+        while true; do
+            snap_rel="snapshots/$snap_base"
+            if (( n > 0 )); then snap_rel="snapshots/$snap_base-$n"; fi
+            if try_mkdir "$MEMORY_REMOTE_PATH" "$snap_rel"; then break; else rc=$?; fi
+            if (( rc != 1 )); then die "failed to create snapshot directory (rc=$rc): '$snap_rel'"; fi
+            n=$((n + 1))
+            if (( n > 100 )); then die "could not create a unique snapshot directory"; fi
+        done
+        SNAP_IN_PROGRESS="$snap_rel"
+        secure_mkdir_p "$MEMORY_REMOTE_PATH" "$snap_rel/local"
+        secure_mkdir_p "$MEMORY_REMOTE_PATH" "$snap_rel/remote"
+        for p in "${snap_local[@]}"; do
+            install_staged "${LOCAL_STAGED[$p]}" "$MEMORY_REMOTE_PATH" "$snap_rel/local/$p" "${L_HASH[$p]}" ABSENT
+        done
+        for p in "${snap_remote[@]}"; do
+            install_staged "${REMOTE_STAGED[$p]}" "$MEMORY_REMOTE_PATH" "$snap_rel/remote/$p" "${R_HASH[$p]}" ABSENT
+        done
+        printf 'host=%s\ncreated=%s\nlocal_files=%d\nremote_files=%d\n' \
+            "$MEMORY_HOST_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${#snap_local[@]}" "${#snap_remote[@]}" \
+            > "$STAGE_DIR/.snapshot-complete"
+        install_staged "$STAGE_DIR/.snapshot-complete" "$MEMORY_REMOTE_PATH" "$snap_rel/.complete" "" ABSENT
+        SNAP_IN_PROGRESS=""
+        echo "snapshot: $MEMORY_REMOTE_PATH/$snap_rel"
+    fi
+
+    # --- pushes: pre-check, then conflict-safe no-clobber installation ---
+    for p in "${PLAN_PUSH[@]}"; do
+        expected="${L_HASH[$p]}"
+        remote_file_hash "$REMOTE_CURRENT/$p"
+        if [[ "$REMOTE_FILE_HASH" != "${R_HASH[$p]:-}" ]]; then
+            die "remote destination changed after planning (compare-and-write refused overwrite): $p — aborting"
+        fi
+        install_staged "${LOCAL_STAGED[$p]}" "$MEMORY_REMOTE_PATH" "current/$p" "$expected" "${R_HASH[$p]:-ABSENT}"
+        echo "pushed      $p  $expected"
+    done
+
+    # --- pulls: pre-check, then conflict-safe no-clobber installation ---
+    for p in "${PLAN_PULL[@]}"; do
+        expected="${R_HASH[$p]}"
+        local_file_hash "$CLAUDE_DIR/$p"
+        if [[ "$LOCAL_FILE_HASH" != "${L_HASH[$p]:-}" ]]; then
+            die "local destination changed after planning (compare-and-write refused overwrite): $p — aborting"
+        fi
+        install_staged "${REMOTE_STAGED[$p]}" "$CLAUDE_DIR" "$p" "$expected" "${L_HASH[$p]:-ABSENT}"
+        PULLED[$p]=1
+        echo "pulled      $p  $expected"
+    done
+
+    # --- base update transaction: build + verify the complete new base in a
+    # --- private staging dir, then swap it in atomically as a set (rollback
+    # --- on post-install verification failure) ---
+    BASE_STAGE="$(mktemp -d "$CONFIG_DIR/.base-new.XXXXXX")"
+    local BASE_PREV="$CONFIG_DIR/.base-prev.$$"
+    if [[ -e "$BASE_DIR" || -L "$BASE_DIR" ]]; then
+        if [[ -L "$BASE_DIR" ]]; then die "base directory is a symlink: $BASE_DIR"; fi
+        if [[ ! -d "$BASE_DIR" ]]; then die "base path is not a directory: $BASE_DIR"; fi
+        if [[ -n "$(find "$BASE_DIR" -type l -print -quit)" ]]; then die "base directory contains symlinks: $BASE_DIR"; fi
+        cp -a "$BASE_DIR/." "$BASE_STAGE/" || die "failed to seed base staging"
+    fi
+    for p in "${SYNC_APPROVED[@]}"; do
+        was_present=0
+        if [[ -n "${L_HASH[$p]:-}" || -n "${PULLED[$p]:-}" ]]; then was_present=1; fi
+        if [[ -L "$CLAUDE_DIR/$p" ]]; then
+            die "local file became a symlink during sync — aborting base update: $p"
+        fi
+        if [[ ! -e "$CLAUDE_DIR/$p" ]]; then
+            if (( was_present )); then
+                die "local file disappeared during sync — aborting base update: $p"
+            fi
+            continue
+        fi
+        if [[ ! -f "$CLAUDE_DIR/$p" ]]; then
+            die "local path is not a regular file — aborting base update: $p"
+        fi
+        expected="${L_HASH[$p]:-}"
+        if [[ -n "${PULLED[$p]:-}" ]]; then expected="${R_HASH[$p]}"; fi
+        if ! h="$(sha256_file "$CLAUDE_DIR/$p")"; then
+            die "failed to re-hash local file — aborting base update: $p"
+        fi
+        if [[ "$h" != "$expected" ]]; then
+            die "local file changed during sync — aborting base update: $p (expected $expected, found $h)"
+        fi
+        mkdir -p -- "$BASE_STAGE/$(dirname -- "$p")"
+        cp -- "$CLAUDE_DIR/$p" "$BASE_STAGE/$p" || die "failed to stage base file: $p"
+        if ! h="$(sha256_file "$BASE_STAGE/$p")"; then die "failed to hash staged base file: $p"; fi
+        if [[ "$h" != "$expected" ]]; then
+            die "local file changed between hash and copy — aborting base update: $p"
+        fi
+        BASE_EXPECTED[$p]="$expected"
+    done
+    if [[ -e "$BASE_DIR" ]]; then
+        if [[ -e "$BASE_PREV" ]]; then die "unexpected leftover: $BASE_PREV"; fi
+        mv -- "$BASE_DIR" "$BASE_PREV" || die "failed to move aside old base"
+    fi
+    if ! mv -- "$BASE_STAGE" "$BASE_DIR"; then
+        if [[ -d "$BASE_PREV" ]]; then mv -- "$BASE_PREV" "$BASE_DIR"; fi
+        die "failed to install new base directory"
+    fi
+    BASE_STAGE=""
+    local rollback=0
+    for p in "${!BASE_EXPECTED[@]}"; do
+        if ! h="$(sha256_file "$BASE_DIR/$p")"; then rollback=1; break; fi
+        if [[ "$h" != "${BASE_EXPECTED[$p]}" ]]; then rollback=1; break; fi
+    done
+    if (( rollback )); then
+        rm -rf -- "$BASE_DIR"
+        if [[ -d "$BASE_PREV" ]]; then mv -- "$BASE_PREV" "$BASE_DIR"; fi
+        die "base verification failed after install — rolled back"
+    fi
+    if [[ -d "$BASE_PREV" ]]; then rm -rf -- "$BASE_PREV"; fi
+    echo "sync apply complete: ${#PLAN_PUSH[@]} pushed, ${#PLAN_PULL[@]} pulled, base updated at $BASE_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+main() {
+    [[ $# -ge 1 ]] || { usage >&2; exit 1; }
+    local cmd="$1"; shift
+    case "$cmd" in
+        collect|sync) ;;
+        -h|--help) usage; exit 0 ;;
+        -v|--version) echo "memory-sync $VERSION"; exit 0 ;;
+        *) echo "memory-sync: error: unknown command '$cmd'" >&2; usage >&2; exit 1 ;;
+    esac
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --dry-run) MODE="dry" ;;
+            --apply) MODE="apply" ;;
+            -h|--help) usage; exit 0 ;;
+            *) echo "memory-sync: error: unknown option '$1'" >&2; exit 1 ;;
+        esac
+        shift
+    done
+    case "$cmd" in
+        collect) cmd_collect ;;
+        sync) cmd_sync ;;
+    esac
+}
+
+main "$@"

@@ -110,3 +110,19 @@ No `push` or `pull` commands. No way to accidentally overwrite.
 | [claude-code-config-sync](https://www.npmjs.com/package/claude-code-config-sync) | MCP server + git | Heavy (Node.js), git-based, no three-way snapshot, no plugin sync |
 
 claude-sync uses a **three-way snapshot** (`last-sync/`) to detect who changed what — so it never blindly overwrites. Conflicts are resolved interactively through Claude, not silently lost. Plugin lists are auto-merged across machines without conflicts.
+
+## Companion tool: memory-sync
+
+`memory-sync` (see [docs/memory-sync.md](docs/memory-sync.md)) is a separate,
+self-contained Bash module for backing up and syncing **Claude memory,
+config and hooks** across workstations, plus one-way hash-approved collection
+into a central store. It shares no code or state with `claude-sync`:
+
+- `memory-sync collect [--dry-run|--apply]` — one-way backup of
+  hash-approved files (`collect.allow`) into `incoming/<host-id>/`, never
+  overwriting, with a JSON manifest and remote hash verification.
+- `memory-sync sync [--dry-run|--apply]` — SHA-256 three-way sync of
+  path-approved files (`sync.allow`) between local, `last-sync` base and
+  remote `current/`; deletions never propagate (they abort as conflicts).
+
+Dry-run is the default; hooks are copied as data and never executed.
